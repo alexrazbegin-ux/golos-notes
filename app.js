@@ -1,0 +1,1089 @@
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'golos_notes_v1';
+  const SETTINGS_KEY = 'golos_settings_v1';
+  const DB_NAME = 'golos_audio_db';
+  const AUDIO_STORE = 'clips';
+
+  const LANGS = [
+    { code: 'ru-RU', label: 'RU' },
+    { code: 'en-US', label: 'EN' }
+  ];
+
+  // State
+  let notes = loadNotes();
+  let settings = loadSettings();
+  let activeTagFilter = 'all';
+  let selectedComposerTags = new Set();
+  let searchQuery = '';
+  let lastDeletedNote = null;
+  let toastTimer = null;
+
+  // Audio / speech state
+  let isRecording = false;
+  let recognition = null;
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let audioChunks = [];
+  let audioContext = null;
+  let analyser = null;
+  let animFrameId = null;
+  let recordStartTime = 0;
+  let timerInterval = null;
+  let interimText = '';
+  let sessionFinalText = '';
+  let pendingAudioBlob = null;
+  let audioUrlCache = new Map();
+
+  // DOM refs
+  const notesCountEl = document.getElementById('notes-count');
+  const langToggleBtn = document.getElementById('lang-toggle');
+  const captureSurface = document.querySelector('.capture-surface');
+  const recordingPanel = document.getElementById('recording-panel');
+  const recordingStatusEl = document.getElementById('recording-status');
+  const recordingTimerEl = document.getElementById('recording-timer');
+  const waveformCanvas = document.getElementById('waveform-canvas');
+  const composerInput = document.getElementById('composer-input');
+  const interimPreview = document.getElementById('interim-preview');
+  const clearComposerBtn = document.getElementById('clear-composer-btn');
+  const saveNoteBtn = document.getElementById('save-note-btn');
+  const tagPickBtns = document.querySelectorAll('.tag-pick');
+  const searchInput = document.getElementById('search-input');
+  const filterChipsEl = document.getElementById('filter-chips');
+  const notesListEl = document.getElementById('notes-list');
+  const emptyStateEl = document.getElementById('empty-state');
+  const recordBtn = document.getElementById('record-btn');
+  const quickPasteBtn = document.getElementById('quick-paste-btn');
+  const focusTextBtn = document.getElementById('focus-text-btn');
+
+  // Shortcut modal refs
+  const openShortcutBtn = document.getElementById('open-shortcut-btn');
+  const shortcutModal = document.getElementById('shortcut-modal');
+  const closeShortcutModalBtn = document.getElementById('close-shortcut-modal');
+  const shortcutBaseUrlInput = document.getElementById('shortcut-base-url');
+  const shortcutSaveUrlEl = document.getElementById('shortcut-save-url');
+  const shortcutRecordUrlEl = document.getElementById('shortcut-record-url');
+  const tabBtns = document.querySelectorAll('.tab-btn');
+  const tabPanels = document.querySelectorAll('.tab-panel');
+
+  // Menu modal refs
+  const openMenuBtn = document.getElementById('open-menu-btn');
+  const menuModal = document.getElementById('menu-modal');
+  const closeMenuModalBtn = document.getElementById('close-menu-modal');
+  const exportMdBtn = document.getElementById('export-md-btn');
+  const exportJsonBtn = document.getElementById('export-json-btn');
+  const importJsonInput = document.getElementById('import-json-input');
+  const saveAudioToggle = document.getElementById('save-audio-toggle');
+  const clearAllBtn = document.getElementById('clear-all-btn');
+
+  // Toast refs
+  const toastEl = document.getElementById('toast');
+  const toastMessageEl = document.getElementById('toast-message');
+  const toastActionEl = document.getElementById('toast-action');
+
+  // Init
+  init();
+
+  function init() {
+    langToggleBtn.textContent = currentLang().label;
+    saveAudioToggle.checked = settings.saveAudio;
+    shortcutBaseUrlInput.value = getDefaultBaseUrl();
+    updateShortcutUrls();
+    bindEvents();
+    handleUrlActions();
+    render();
+    registerServiceWorker();
+  }
+
+  function loadNotes() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+    return [];
+  }
+
+  function persistNotes() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
+    } catch (_) {
+      showToast('Не удалось сохранить заметку в браузере');
+    }
+  }
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (raw) {
+        return { lang: 'ru-RU', saveAudio: true, ...JSON.parse(raw) };
+      }
+    } catch (_) {
+      // ignore
+    }
+    return { lang: 'ru-RU', saveAudio: true };
+  }
+
+  function persistSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  function currentLang() {
+    return LANGS.find((l) => l.code === settings.lang) || LANGS[0];
+  }
+
+  function getDefaultBaseUrl() {
+    if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+      return `${window.location.origin}${window.location.pathname}`;
+    }
+    return 'https://alexrazbegin-ux.github.io/golos-notes/';
+  }
+
+  function updateShortcutUrls() {
+    let base = (shortcutBaseUrlInput.value || getDefaultBaseUrl()).trim();
+    if (base && !base.endsWith('/') && !base.endsWith('.html')) {
+      base += '/';
+    }
+    shortcutSaveUrlEl.textContent = `${base}?text=TEXT`;
+    shortcutRecordUrlEl.textContent = `${base}?record=1`;
+  }
+
+  // IndexedDB audio storage
+  function openAudioDb() {
+    return new Promise((resolve, reject) => {
+      if (!window.indexedDB) {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore(AUDIO_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function saveAudioClip(id, blob) {
+    try {
+      const db = await openAudioDb();
+      return new Promise((resolve) => {
+        const tx = db.transaction(AUDIO_STORE, 'readwrite');
+        tx.objectStore(AUDIO_STORE).put(blob, id);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function getAudioClip(id) {
+    try {
+      const db = await openAudioDb();
+      return new Promise((resolve) => {
+        const tx = db.transaction(AUDIO_STORE, 'readonly');
+        const req = tx.objectStore(AUDIO_STORE).get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function deleteAudioClip(id) {
+    if (audioUrlCache.has(id)) {
+      URL.revokeObjectURL(audioUrlCache.get(id));
+      audioUrlCache.delete(id);
+    }
+    try {
+      const db = await openAudioDb();
+      const tx = db.transaction(AUDIO_STORE, 'readwrite');
+      tx.objectStore(AUDIO_STORE).delete(id);
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  // Handle URL parameters from iPhone Shortcuts
+  function handleUrlActions() {
+    const params = new URLSearchParams(window.location.search);
+    const incomingText = params.get('text') || params.get('note') || params.get('inbox');
+    const incomingTag = params.get('tag');
+    const shouldRecord = params.get('record') === '1' || params.get('new') === 'voice';
+
+    if (incomingText && incomingText.trim()) {
+      const tags = incomingTag
+        ? incomingTag.split(',').map((t) => normalizeTag(t)).filter(Boolean)
+        : extractInlineTags(incomingText);
+      addNote({
+        text: incomingText.trim(),
+        tags,
+        source: 'Команда iPhone'
+      });
+      cleanUrl();
+      showToast('Заметка из Быстрой команды сохранена');
+      return;
+    }
+
+    if (shouldRecord) {
+      cleanUrl();
+      // Try starting recording immediately; if browser blocks without gesture, highlight button
+      setTimeout(() => {
+        startRecording().catch(() => {
+          showToast('Нажмите красную кнопку, чтобы начать запись');
+          recordBtn.focus();
+        });
+      }, 200);
+    }
+  }
+
+  function cleanUrl() {
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  }
+
+  function bindEvents() {
+    langToggleBtn.addEventListener('click', () => {
+      const idx = LANGS.findIndex((l) => l.code === settings.lang);
+      const next = LANGS[(idx + 1) % LANGS.length];
+      settings.lang = next.code;
+      persistSettings();
+      langToggleBtn.textContent = next.label;
+      showToast(`Язык распознавания: ${next.code === 'ru-RU' ? 'Русский' : 'English'}`);
+    });
+
+    composerInput.addEventListener('input', () => {
+      autoGrowTextarea(composerInput);
+      syncComposerButtons();
+    });
+
+    composerInput.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        saveComposerNote();
+      }
+    });
+
+    tagPickBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tag = btn.dataset.tag;
+        if (selectedComposerTags.has(tag)) {
+          selectedComposerTags.delete(tag);
+          btn.classList.remove('active');
+        } else {
+          selectedComposerTags.add(tag);
+          btn.classList.add('active');
+        }
+      });
+    });
+
+    clearComposerBtn.addEventListener('click', () => {
+      resetComposer();
+    });
+
+    saveNoteBtn.addEventListener('click', () => {
+      saveComposerNote();
+    });
+
+    searchInput.addEventListener('input', (e) => {
+      searchQuery = e.target.value.trim().toLowerCase();
+      renderNotes();
+    });
+
+    recordBtn.addEventListener('click', () => {
+      if (isRecording) {
+        stopRecording(true);
+      } else {
+        startRecording().catch((err) => {
+          console.error(err);
+          showToast('Нет доступа к микрофону. Проверьте разрешения браузера.');
+        });
+      }
+    });
+
+    quickPasteBtn.addEventListener('click', async () => {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text && text.trim()) {
+          composerInput.value = composerInput.value
+            ? `${composerInput.value.trim()} ${text.trim()}`
+            : text.trim();
+          autoGrowTextarea(composerInput);
+          syncComposerButtons();
+          composerInput.focus();
+          showToast('Текст вставлен из буфера');
+        } else {
+          showToast('Буфер обмена пуст');
+        }
+      } catch (_) {
+        composerInput.focus();
+        showToast('Вставьте текст вручную (⌘V / долгое нажатие)');
+      }
+    });
+
+    focusTextBtn.addEventListener('click', () => {
+      composerInput.focus();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    // Global keyboard shortcut: 'r' to toggle recording when not typing
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement?.tagName;
+      const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable;
+      if (e.key === 'Escape') {
+        if (!shortcutModal.hidden) shortcutModal.hidden = true;
+        else if (!menuModal.hidden) menuModal.hidden = true;
+        else if (isRecording) stopRecording(true);
+      } else if (!isEditing && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        recordBtn.click();
+      }
+    });
+
+    // Shortcut modal
+    openShortcutBtn.addEventListener('click', () => {
+      updateShortcutUrls();
+      shortcutModal.hidden = false;
+    });
+    closeShortcutModalBtn.addEventListener('click', () => {
+      shortcutModal.hidden = true;
+    });
+    shortcutModal.addEventListener('click', (e) => {
+      if (e.target === shortcutModal) shortcutModal.hidden = true;
+    });
+    shortcutBaseUrlInput.addEventListener('input', updateShortcutUrls);
+
+    tabBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        tabBtns.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        tabPanels.forEach((p) => {
+          p.hidden = p.id !== `tab-${target}`;
+        });
+      });
+    });
+
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const el = document.getElementById(btn.dataset.copyTarget);
+        if (el) copyText(el.textContent, 'Ссылка скопирована');
+      });
+    });
+
+    // Menu modal
+    openMenuBtn.addEventListener('click', () => {
+      menuModal.hidden = false;
+    });
+    closeMenuModalBtn.addEventListener('click', () => {
+      menuModal.hidden = true;
+    });
+    menuModal.addEventListener('click', (e) => {
+      if (e.target === menuModal) menuModal.hidden = true;
+    });
+
+    saveAudioToggle.addEventListener('change', () => {
+      settings.saveAudio = saveAudioToggle.checked;
+      persistSettings();
+    });
+
+    exportMdBtn.addEventListener('click', exportMarkdown);
+    exportJsonBtn.addEventListener('click', exportJson);
+    importJsonInput.addEventListener('change', importJson);
+    clearAllBtn.addEventListener('click', () => {
+      if (notes.length === 0) {
+        showToast('Список и так пуст');
+        return;
+      }
+      if (confirm('Удалить все заметки без возможности восстановления?')) {
+        notes.forEach((n) => {
+          if (n.hasAudio) deleteAudioClip(n.id);
+        });
+        notes = [];
+        persistNotes();
+        menuModal.hidden = true;
+        render();
+        showToast('Все заметки удалены');
+      }
+    });
+  }
+
+  function autoGrowTextarea(el) {
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 280)}px`;
+  }
+
+  function syncComposerButtons() {
+    const hasText = composerInput.value.trim().length > 0;
+    saveNoteBtn.disabled = !hasText && !pendingAudioBlob;
+    clearComposerBtn.hidden = !hasText && !pendingAudioBlob && selectedComposerTags.size === 0;
+  }
+
+  function resetComposer() {
+    composerInput.value = '';
+    composerInput.style.height = '';
+    interimText = '';
+    sessionFinalText = '';
+    pendingAudioBlob = null;
+    interimPreview.hidden = true;
+    interimPreview.textContent = '';
+    selectedComposerTags.clear();
+    tagPickBtns.forEach((b) => b.classList.remove('active'));
+    syncComposerButtons();
+  }
+
+  function normalizeTag(raw) {
+    return raw.trim().replace(/^#+/, '').toLowerCase();
+  }
+
+  function extractInlineTags(text) {
+    const matches = text.match(/#([\p{L}\p{N}_-]+)/gu) || [];
+    return [...new Set(matches.map((m) => normalizeTag(m)))];
+  }
+
+  async function saveComposerNote() {
+    const text = composerInput.value.trim();
+    if (!text && !pendingAudioBlob) return;
+
+    const tags = [...new Set([...selectedComposerTags, ...extractInlineTags(text)])];
+    const audioBlob = pendingAudioBlob;
+    resetComposer();
+
+    await addNote({
+      text: text || 'Голосовая заметка',
+      tags,
+      audioBlob,
+      source: audioBlob ? 'Голос' : null
+    });
+
+    showToast('Сохранено');
+  }
+
+  async function addNote({ text, tags = [], audioBlob = null, source = null }) {
+    const id = (crypto.randomUUID && crypto.randomUUID()) || `n_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let hasAudio = false;
+    if (audioBlob) {
+      hasAudio = await saveAudioClip(id, audioBlob);
+    }
+    const note = {
+      id,
+      text,
+      tags,
+      pinned: false,
+      hasAudio,
+      source,
+      createdAt: new Date().toISOString()
+    };
+    notes.unshift(note);
+    persistNotes();
+    render();
+    return note;
+  }
+
+  // Recording & Speech Recognition
+  async function startRecording() {
+    if (isRecording) return;
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const canCaptureAudio = Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+    if (!SpeechRecognition && !canCaptureAudio) {
+      if (!window.isSecureContext) {
+        showToast('Для микрофона нужен HTTPS (или localhost). Опубликуйте сайт или откройте через HTTPS.');
+      } else {
+        showToast('Микрофон недоступен в этом окне — откройте приложение в Safari или Chrome.');
+      }
+      return;
+    }
+
+    let micError = null;
+    // Request mic stream for waveform + optional audio clip
+    if (canCaptureAudio) {
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        setupWaveform(mediaStream);
+
+        if (settings.saveAudio && window.MediaRecorder) {
+          audioChunks = [];
+          try {
+            mediaRecorder = new MediaRecorder(mediaStream);
+            mediaRecorder.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+            };
+            mediaRecorder.onstop = () => {
+              if (audioChunks.length > 0) {
+                pendingAudioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+                syncComposerButtons();
+              }
+            };
+            mediaRecorder.start();
+          } catch (_) {
+            mediaRecorder = null;
+          }
+        }
+      } catch (err) {
+        micError = err;
+        // If there is no SpeechRecognition fallback either, explain the real reason
+        if (!SpeechRecognition) {
+          const msg = getMicErrorMessage(err);
+          showToast(msg);
+          return;
+        }
+      }
+    }
+
+    isRecording = true;
+    sessionFinalText = composerInput.value ? `${composerInput.value.trim()} ` : '';
+    interimText = '';
+    recordStartTime = Date.now();
+    updateRecordingUI(true, SpeechRecognition ? 'Слушаю…' : 'Запись аудио…');
+
+    timerInterval = setInterval(() => {
+      const sec = Math.floor((Date.now() - recordStartTime) / 1000);
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      recordingTimerEl.textContent = `${m}:${s}`;
+    }, 250);
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = settings.lang;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      recognition.onresult = (event) => {
+        let finalChunk = '';
+        let interimChunk = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const transcript = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalChunk += `${transcript.trim()} `;
+          } else {
+            interimChunk += transcript;
+          }
+        }
+        if (finalChunk) {
+          sessionFinalText += finalChunk;
+          composerInput.value = sessionFinalText.trim();
+          autoGrowTextarea(composerInput);
+          syncComposerButtons();
+        }
+        interimText = interimChunk.trim();
+        if (interimText) {
+          interimPreview.textContent = interimText;
+          interimPreview.hidden = false;
+        } else {
+          interimPreview.hidden = true;
+        }
+      };
+
+      recognition.onerror = (event) => {
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          showToast(micError ? getMicErrorMessage(micError) : 'Доступ к микрофону запрещён — разрешите его в настройках сайта.');
+          stopRecording(false);
+        } else if (event.error === 'audio-capture') {
+          showToast('Микрофон не найден или занят другим приложением.');
+          stopRecording(false);
+        } else if (event.error === 'network') {
+          showToast('Ошибка сети при распознавании речи.');
+        }
+      };
+
+      recognition.onend = () => {
+        if (isRecording) {
+          // Auto-restart on silent breaks in iOS/Chrome
+          try {
+            recognition.start();
+          } catch (_) {
+            // ignore
+          }
+        }
+      };
+
+      try {
+        recognition.start();
+      } catch (err) {
+        if (!mediaStream) {
+          showToast(micError ? getMicErrorMessage(micError) : 'Не удалось запустить распознавание речи.');
+          stopRecording(false);
+        }
+      }
+    }
+  }
+
+  function getMicErrorMessage(err) {
+    const name = err && err.name;
+    if (!window.isSecureContext) {
+      return 'Для микрофона нужен HTTPS (или localhost).';
+    }
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return 'Доступ к микрофону запрещён. Разрешите микрофон в настройках браузера/сайта.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return 'Микрофон не обнаружен на этом устройстве.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'Микрофон занят другим приложением.';
+    }
+    if (name === 'SecurityError') {
+      return 'Это окно запрещает доступ к микрофону — откройте приложение в Safari или Chrome.';
+    }
+    return 'Нет доступа к микрофону. Откройте приложение по HTTPS в Safari или Chrome.';
+  }
+
+  function stopRecording(autoSaveIfSpoken) {
+    if (!isRecording) return;
+    isRecording = false;
+
+    clearInterval(timerInterval);
+    if (animFrameId) cancelAnimationFrame(animFrameId);
+
+    if (recognition) {
+      const r = recognition;
+      recognition = null;
+      r.onend = null;
+      try { r.stop(); } catch (_) {}
+    }
+
+    const finalize = () => {
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      if (audioContext) {
+        audioContext.close().catch(() => {});
+        audioContext = null;
+        analyser = null;
+      }
+
+      if (interimText) {
+        composerInput.value = `${(sessionFinalText || composerInput.value).trim()} ${interimText}`.trim();
+        autoGrowTextarea(composerInput);
+      }
+
+      updateRecordingUI(false);
+      syncComposerButtons();
+
+      // Auto-save when stopped and text/audio exists for effortless one-tap flow
+      if (autoSaveIfSpoken && (composerInput.value.trim() || pendingAudioBlob)) {
+        saveComposerNote();
+      }
+    };
+
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.addEventListener('stop', finalize, { once: true });
+      mediaRecorder.stop();
+    } else {
+      finalize();
+    }
+  }
+
+  function updateRecordingUI(active, statusText = 'Слушаю…') {
+    captureSurface.classList.toggle('is-recording', active);
+    recordingPanel.hidden = !active;
+    recordingStatusEl.textContent = statusText;
+    recordBtn.classList.toggle('is-recording', active);
+    recordBtn.setAttribute('aria-pressed', String(active));
+    recordBtn.setAttribute('aria-label', active ? 'Остановить запись и сохранить' : 'Начать голосовую запись');
+    if (!active) {
+      recordingTimerEl.textContent = '00:00';
+      interimPreview.hidden = true;
+      interimPreview.textContent = '';
+    }
+  }
+
+  function setupWaveform(stream) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      audioContext = new AudioCtx();
+      const source = audioContext.createMediaStreamSource(stream);
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = 128;
+      source.connect(analyser);
+      drawWaveform();
+    } catch (_) {
+      // waveform is decorative
+    }
+  }
+
+  function drawWaveform() {
+    if (!analyser || !waveformCanvas) return;
+    const ctx = waveformCanvas.getContext('2d');
+    const width = waveformCanvas.width;
+    const height = waveformCanvas.height;
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    const bars = 44;
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#c83e2b';
+
+    const loop = () => {
+      if (!isRecording || !analyser) return;
+      analyser.getByteFrequencyData(data);
+      ctx.clearRect(0, 0, width, height);
+
+      const gap = width / bars;
+      const barW = Math.max(3, gap * 0.48);
+
+      ctx.fillStyle = accent;
+      for (let i = 0; i < bars; i++) {
+        const val = data[i % data.length] / 255;
+        const barH = Math.max(4, val * (height - 6));
+        const x = i * gap + (gap - barW) / 2;
+        const y = (height - barH) / 2;
+        ctx.globalAlpha = 0.35 + val * 0.65;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(x, y, barW, barH, 3) : ctx.rect(x, y, barW, barH);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      animFrameId = requestAnimationFrame(loop);
+    };
+    loop();
+  }
+
+  // Rendering
+  function render() {
+    notesCountEl.textContent = String(notes.length);
+    renderFilterChips();
+    renderNotes();
+  }
+
+  function renderFilterChips() {
+    const tagSet = new Set();
+    notes.forEach((n) => (n.tags || []).forEach((t) => tagSet.add(t)));
+    const chips = [
+      { id: 'all', label: 'Все' },
+      { id: '__pinned', label: 'Закреплённые' },
+      ...[...tagSet].sort().map((t) => ({ id: t, label: `#${t}` }))
+    ];
+
+    if (activeTagFilter !== 'all' && activeTagFilter !== '__pinned' && !tagSet.has(activeTagFilter)) {
+      activeTagFilter = 'all';
+    }
+
+    filterChipsEl.innerHTML = '';
+    chips.forEach((c) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `chip${activeTagFilter === c.id ? ' active' : ''}`;
+      btn.textContent = c.label;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', String(activeTagFilter === c.id));
+      btn.addEventListener('click', () => {
+        activeTagFilter = c.id;
+        renderFilterChips();
+        renderNotes();
+      });
+      filterChipsEl.appendChild(btn);
+    });
+  }
+
+  function renderNotes() {
+    const filtered = notes
+      .filter((note) => {
+        if (activeTagFilter === '__pinned' && !note.pinned) return false;
+        if (activeTagFilter !== 'all' && activeTagFilter !== '__pinned') {
+          if (!(note.tags || []).includes(activeTagFilter)) return false;
+        }
+        if (searchQuery) {
+          const hay = `${note.text} ${(note.tags || []).join(' ')}`.toLowerCase();
+          return hay.includes(searchQuery);
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      });
+
+    notesListEl.innerHTML = '';
+    emptyStateEl.hidden = filtered.length > 0;
+    if (notes.length > 0 && filtered.length === 0) {
+      emptyStateEl.querySelector('.empty-title').textContent = 'Ничего не найдено';
+      emptyStateEl.querySelector('.empty-hint').textContent = 'Попробуйте другой запрос или сбросьте фильтр.';
+    } else {
+      emptyStateEl.querySelector('.empty-title').textContent = 'Пока тихо';
+      emptyStateEl.querySelector('.empty-hint').textContent = 'Нажмите красную кнопку ниже и надиктуйте первую мысль. Всё сохраняется прямо на устройстве.';
+    }
+
+    filtered.forEach((note) => {
+      const card = document.createElement('article');
+      card.className = `note-card${note.pinned ? ' is-pinned' : ''}`;
+
+      const textEl = document.createElement('p');
+      textEl.className = 'note-text';
+      textEl.textContent = note.text;
+      textEl.contentEditable = 'true';
+      textEl.spellcheck = true;
+      textEl.title = 'Нажмите, чтобы отредактировать';
+      textEl.addEventListener('blur', () => {
+        const updated = textEl.textContent.trim();
+        if (updated && updated !== note.text) {
+          note.text = updated;
+          note.tags = [...new Set([...(note.tags || []), ...extractInlineTags(updated)])];
+          persistNotes();
+          renderFilterChips();
+        } else if (!updated) {
+          textEl.textContent = note.text;
+        }
+      });
+      card.appendChild(textEl);
+
+      if (note.hasAudio) {
+        const audioPlaceholder = document.createElement('div');
+        card.appendChild(audioPlaceholder);
+        attachAudioPlayer(note.id, audioPlaceholder);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'note-meta';
+
+      const info = document.createElement('div');
+      info.className = 'note-info';
+
+      const timeEl = document.createElement('span');
+      timeEl.className = 'note-time';
+      timeEl.textContent = formatTime(note.createdAt);
+      info.appendChild(timeEl);
+
+      if (note.source === 'Команда iPhone') {
+        const src = document.createElement('span');
+        src.className = 'note-source';
+        src.textContent = 'iPhone';
+        info.appendChild(src);
+      }
+
+      (note.tags || []).forEach((tag) => {
+        const t = document.createElement('span');
+        t.className = 'note-tag';
+        t.textContent = `#${tag}`;
+        info.appendChild(t);
+      });
+
+      const actions = document.createElement('div');
+      actions.className = 'note-actions';
+
+      const pinBtn = makeActionBtn(
+        note.pinned ? 'Открепить' : 'Закрепить',
+        `<svg width="14" height="14" viewBox="0 0 24 24" fill="${note.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1Z"/></svg>`,
+        () => {
+          note.pinned = !note.pinned;
+          persistNotes();
+          renderNotes();
+        },
+        note.pinned ? 'is-active' : ''
+      );
+
+      const copyBtn = makeActionBtn(
+        'Копировать',
+        `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+        () => copyText(note.text, 'Скопировано')
+      );
+
+      const delBtn = makeActionBtn(
+        'Удалить',
+        `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
+        () => deleteNote(note),
+        'danger'
+      );
+
+      actions.append(pinBtn, copyBtn, delBtn);
+
+      if (navigator.share) {
+        const shareBtn = makeActionBtn(
+          'Поделиться',
+          `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>`,
+          () => navigator.share({ text: note.text }).catch(() => {})
+        );
+        actions.insertBefore(shareBtn, delBtn);
+      }
+
+      meta.append(info, actions);
+      card.appendChild(meta);
+      notesListEl.appendChild(card);
+    });
+  }
+
+  async function attachAudioPlayer(id, container) {
+    let url = audioUrlCache.get(id);
+    if (!url) {
+      const blob = await getAudioClip(id);
+      if (!blob) return;
+      url = URL.createObjectURL(blob);
+      audioUrlCache.set(id, url);
+    }
+    const audio = document.createElement('audio');
+    audio.className = 'note-audio';
+    audio.controls = true;
+    audio.preload = 'metadata';
+    audio.src = url;
+    container.replaceWith(audio);
+  }
+
+  function makeActionBtn(label, svgHtml, onClick, extraClass = '') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `note-action-btn ${extraClass}`.trim();
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    btn.innerHTML = svgHtml;
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function deleteNote(note) {
+    const idx = notes.findIndex((n) => n.id === note.id);
+    if (idx === -1) return;
+    lastDeletedNote = { note, idx };
+    notes.splice(idx, 1);
+    persistNotes();
+    render();
+
+    showToast('Заметка удалена', 'Вернуть', () => {
+      if (!lastDeletedNote) return;
+      notes.splice(lastDeletedNote.idx, 0, lastDeletedNote.note);
+      lastDeletedNote = null;
+      persistNotes();
+      render();
+    });
+  }
+
+  function formatTime(iso) {
+    const d = new Date(iso);
+    const now = new Date();
+    const isToday = d.toDateString() === now.toDateString();
+    const hhmm = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    if (isToday) return `Сегодня, ${hhmm}`;
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+    if (d.toDateString() === yesterday.toDateString()) return `Вчера, ${hhmm}`;
+    return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) + `, ${hhmm}`;
+  }
+
+  // Export / Import
+  function exportMarkdown() {
+    if (notes.length === 0) {
+      showToast('Нет заметок для экспорта');
+      return;
+    }
+    const lines = ['# Голос — заметки', ''];
+    notes.forEach((n) => {
+      const date = new Date(n.createdAt).toLocaleString('ru-RU');
+      const tags = (n.tags || []).map((t) => `#${t}`).join(' ');
+      lines.push(`## ${date}${tags ? ` · ${tags}` : ''}`);
+      lines.push('');
+      lines.push(n.text);
+      lines.push('');
+    });
+    downloadFile('golos-notes.md', lines.join('\n'), 'text/markdown;charset=utf-8');
+    menuModal.hidden = true;
+    showToast('Markdown экспортирован');
+  }
+
+  function exportJson() {
+    const payload = JSON.stringify({ exportedAt: new Date().toISOString(), notes }, null, 2);
+    downloadFile('golos-backup.json', payload, 'application/json;charset=utf-8');
+    menuModal.hidden = true;
+    showToast('Резервная копия скачана');
+  }
+
+  function importJson(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        const incoming = Array.isArray(parsed) ? parsed : parsed.notes;
+        if (!Array.isArray(incoming)) throw new Error('bad format');
+        const existingIds = new Set(notes.map((n) => n.id));
+        let added = 0;
+        incoming.forEach((n) => {
+          if (n && typeof n.text === 'string' && !existingIds.has(n.id)) {
+            notes.push({ ...n, hasAudio: false });
+            added++;
+          }
+        });
+        notes.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        persistNotes();
+        render();
+        menuModal.hidden = true;
+        showToast(`Импортировано: ${added}`);
+      } catch (_) {
+        showToast('Неверный формат файла .json');
+      } finally {
+        importJsonInput.value = '';
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function downloadFile(filename, content, type) {
+    const blob = new Blob([content], { type });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function copyText(text, successMsg) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg);
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      showToast(successMsg);
+    }
+  }
+
+  function showToast(msg, actionLabel = null, onAction = null) {
+    toastMessageEl.textContent = msg;
+    if (actionLabel && onAction) {
+      toastActionEl.textContent = actionLabel;
+      toastActionEl.hidden = false;
+      toastActionEl.onclick = () => {
+        onAction();
+        toastEl.hidden = true;
+      };
+    } else {
+      toastActionEl.hidden = true;
+      toastActionEl.onclick = null;
+    }
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, actionLabel ? 5000 : 2600);
+  }
+
+  function registerServiceWorker() {
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  }
+})();
