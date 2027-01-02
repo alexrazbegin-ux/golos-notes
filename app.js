@@ -93,6 +93,27 @@
   const storageBadgeEl = document.getElementById('storage-badge');
   const storageDetailsEl = document.getElementById('storage-details');
 
+  // Cloud sync modal refs
+  const openSyncBtn = document.getElementById('open-sync-btn');
+  const syncDotEl = document.getElementById('sync-dot');
+  const syncModal = document.getElementById('sync-modal');
+  const closeSyncModalBtn = document.getElementById('close-sync-modal');
+  const syncStatusTitleEl = document.getElementById('sync-status-title');
+  const syncStatusSubEl = document.getElementById('sync-status-sub');
+  const syncNowBtn = document.getElementById('sync-now-btn');
+  const syncUrlInput = document.getElementById('sync-url-input');
+  const syncTokenInput = document.getElementById('sync-token-input');
+  const genTokenBtn = document.getElementById('gen-token-btn');
+  const saveSyncBtn = document.getElementById('save-sync-btn');
+  const disableSyncBtn = document.getElementById('disable-sync-btn');
+  const syncPairBox = document.getElementById('sync-pair-box');
+  const syncPairUrlEl = document.getElementById('sync-pair-url');
+  const copyGasBtn = document.getElementById('copy-gas-btn');
+
+  let syncInFlight = false;
+  let syncDebounceTimer = null;
+  let syncLastError = '';
+
   // Toast refs
   const toastEl = document.getElementById('toast');
   const toastMessageEl = document.getElementById('toast-message');
@@ -108,8 +129,11 @@
     updateShortcutUrls();
     bindEvents();
     handleUrlActions();
+    updateSyncUI();
     render();
-    hydrateStorage();
+    hydrateStorage().then(() => {
+      if (isSyncConfigured()) syncNow({ silent: true });
+    });
     registerServiceWorker();
   }
 
@@ -126,7 +150,7 @@
     return [];
   }
 
-  function persistNotes() {
+  function persistNotes(skipSync = false) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
     } catch (_) {
@@ -134,18 +158,31 @@
     }
     syncNotesToDb(notes);
     updateStorageStats();
+    if (!skipSync && isSyncConfigured()) {
+      scheduleSync();
+    }
   }
 
   function loadSettings() {
+    const defaults = {
+      lang: 'ru-RU',
+      saveAudio: true,
+      lastSaveMode: 'both',
+      syncUrl: '',
+      syncToken: '',
+      lastSyncedAt: '',
+      syncTombstones: {}
+    };
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
       if (raw) {
-        return { lang: 'ru-RU', saveAudio: true, lastSaveMode: 'both', ...JSON.parse(raw) };
+        const parsed = JSON.parse(raw);
+        return { ...defaults, ...parsed, syncTombstones: parsed.syncTombstones || {} };
       }
     } catch (_) {
       // ignore
     }
-    return { lang: 'ru-RU', saveAudio: true, lastSaveMode: 'both' };
+    return defaults;
   }
 
   function persistSettings() {
@@ -332,9 +369,23 @@
     }
   }
 
-  // Handle URL parameters from iPhone Shortcuts
+  // Handle URL parameters from iPhone Shortcuts or device sync pairing link
   function handleUrlActions() {
     const params = new URLSearchParams(window.location.search);
+    const syncUrlParam = (params.get('sync_url') || '').trim();
+    const syncTokenParam = (params.get('sync_token') || '').trim();
+
+    if (syncUrlParam && syncTokenParam) {
+      settings.syncUrl = syncUrlParam;
+      settings.syncToken = syncTokenParam;
+      persistSettings();
+      cleanUrl();
+      updateSyncUI();
+      showToast('Облачная синхронизация подключена');
+      setTimeout(() => syncNow({ silent: false }), 250);
+      return;
+    }
+
     const incomingText = params.get('text') || params.get('note') || params.get('inbox');
     const incomingTitle = (params.get('title') || '').trim();
     const incomingTag = params.get('tag');
@@ -481,10 +532,82 @@
       if (e.key === 'Escape') {
         if (!shortcutModal.hidden) shortcutModal.hidden = true;
         else if (!menuModal.hidden) menuModal.hidden = true;
+        else if (!syncModal.hidden) syncModal.hidden = true;
         else if (isRecording) stopRecording(true);
       } else if (!isEditing && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
         recordBtn.click();
+      }
+    });
+
+    // Cloud sync modal
+    openSyncBtn.addEventListener('click', () => {
+      syncUrlInput.value = settings.syncUrl || '';
+      syncTokenInput.value = settings.syncToken || '';
+      updateSyncUI();
+      syncModal.hidden = false;
+    });
+    closeSyncModalBtn.addEventListener('click', () => {
+      syncModal.hidden = true;
+    });
+    syncModal.addEventListener('click', (e) => {
+      if (e.target === syncModal) syncModal.hidden = true;
+    });
+    genTokenBtn.addEventListener('click', () => {
+      const tok = generateSyncToken();
+      syncTokenInput.value = tok;
+      settings.syncToken = tok;
+      persistSettings();
+      updateSyncUI();
+      showToast('Секретный ключ создан');
+    });
+    copyGasBtn.addEventListener('click', () => {
+      let tok = syncTokenInput.value.trim();
+      if (!tok) {
+        tok = generateSyncToken();
+        syncTokenInput.value = tok;
+        settings.syncToken = tok;
+        persistSettings();
+        updateSyncUI();
+      }
+      copyText(buildAppsScriptCode(tok), 'Код Code.gs скопирован (уже с ключом)');
+    });
+    saveSyncBtn.addEventListener('click', () => {
+      const url = syncUrlInput.value.trim();
+      const token = syncTokenInput.value.trim();
+      if (!url || !url.startsWith('https://')) {
+        showToast('Вставьте HTTPS-ссылку веб-приложения Apps Script (/exec)');
+        return;
+      }
+      if (!token) {
+        showToast('Создайте или введите секретный ключ');
+        return;
+      }
+      settings.syncUrl = url;
+      settings.syncToken = token;
+      persistSettings();
+      updateSyncUI();
+      syncNow({ silent: false });
+    });
+    syncNowBtn.addEventListener('click', () => {
+      syncNow({ silent: false });
+    });
+    disableSyncBtn.addEventListener('click', () => {
+      settings.syncUrl = '';
+      settings.lastSyncedAt = '';
+      syncLastError = '';
+      persistSettings();
+      syncUrlInput.value = '';
+      updateSyncUI();
+      showToast('Синхронизация отключена');
+    });
+
+    window.addEventListener('online', () => {
+      if (isSyncConfigured()) syncNow({ silent: true });
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && isSyncConfigured()) {
+        syncNow({ silent: true });
       }
     });
 
@@ -548,9 +671,12 @@
         return;
       }
       if (confirm('Удалить все заметки без возможности восстановления?')) {
+        const nowIso = new Date().toISOString();
         notes.forEach((n) => {
+          settings.syncTombstones[n.id] = nowIso;
           if (n.hasAudio) deleteAudioClip(n.id);
         });
+        persistSettings();
         notes = [];
         persistNotes();
         menuModal.hidden = true;
@@ -748,6 +874,7 @@
     if (audioBlob) {
       hasAudio = await saveAudioClip(id, audioBlob);
     }
+    const nowIso = new Date().toISOString();
     const note = {
       id,
       title,
@@ -758,7 +885,8 @@
       duration: duration || 0,
       isVoiceOnly: Boolean(isVoiceOnly),
       source,
-      createdAt: new Date().toISOString()
+      createdAt: nowIso,
+      updatedAt: nowIso
     };
     notes.unshift(note);
     persistNotes();
@@ -1129,6 +1257,7 @@
         const updated = titleEl.textContent.trim();
         if (updated !== (note.title || '')) {
           note.title = updated;
+          note.updatedAt = new Date().toISOString();
           note.tags = [...new Set([...(note.tags || []), ...extractInlineTags(updated)])];
           persistNotes();
           renderFilterChips();
@@ -1153,6 +1282,7 @@
           const updated = textEl.textContent.trim();
           if (updated && updated !== note.text) {
             note.text = updated;
+            note.updatedAt = new Date().toISOString();
             note.tags = [...new Set([...(note.tags || []), ...extractInlineTags(updated)])];
             persistNotes();
             renderFilterChips();
@@ -1211,6 +1341,7 @@
         `<svg width="14" height="14" viewBox="0 0 24 24" fill="${note.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1Z"/></svg>`,
         () => {
           note.pinned = !note.pinned;
+          note.updatedAt = new Date().toISOString();
           persistNotes();
           renderNotes();
         },
@@ -1279,11 +1410,16 @@
     if (idx === -1) return;
     lastDeletedNote = { note, idx };
     notes.splice(idx, 1);
+    settings.syncTombstones[note.id] = new Date().toISOString();
+    persistSettings();
     persistNotes();
     render();
 
     showToast('Заметка удалена', 'Вернуть', () => {
       if (!lastDeletedNote) return;
+      delete settings.syncTombstones[lastDeletedNote.note.id];
+      lastDeletedNote.note.updatedAt = new Date().toISOString();
+      persistSettings();
       notes.splice(lastDeletedNote.idx, 0, lastDeletedNote.note);
       lastDeletedNote = null;
       persistNotes();
@@ -1409,6 +1545,256 @@
     toastTimer = setTimeout(() => {
       toastEl.hidden = true;
     }, actionLabel ? 5000 : 2600);
+  }
+
+  // Cloud Sync (Google Sheets via Apps Script Web App)
+  function isSyncConfigured() {
+    return Boolean(settings.syncUrl && settings.syncUrl.startsWith('https://') && settings.syncToken);
+  }
+
+  function generateSyncToken() {
+    const bytes = new Uint8Array(18);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function scheduleSync() {
+    if (!isSyncConfigured()) return;
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = setTimeout(() => {
+      syncNow({ silent: true });
+    }, 1200);
+  }
+
+  function updateSyncUI() {
+    const configured = isSyncConfigured();
+    syncDotEl.className = 'sync-dot';
+    if (syncInFlight) {
+      syncDotEl.classList.add('is-syncing');
+      syncStatusTitleEl.textContent = 'Синхронизация…';
+      syncStatusSubEl.textContent = 'Обмениваемся заметками с Google Таблицей.';
+    } else if (!configured) {
+      syncStatusTitleEl.textContent = 'Не подключено';
+      syncStatusSubEl.textContent = 'Заметки пока хранятся только на этом устройстве.';
+    } else if (syncLastError) {
+      syncDotEl.classList.add('is-error');
+      syncStatusTitleEl.textContent = 'Ошибка синхронизации';
+      syncStatusSubEl.textContent = syncLastError;
+    } else {
+      syncDotEl.classList.add('is-ok');
+      syncStatusTitleEl.textContent = 'Синхронизация включена';
+      syncStatusSubEl.textContent = settings.lastSyncedAt
+        ? `Обновлено: ${formatTime(settings.lastSyncedAt)}`
+        : 'Готово к первой синхронизации.';
+    }
+
+    syncNowBtn.hidden = !configured || syncInFlight;
+    disableSyncBtn.hidden = !configured;
+
+    if (configured) {
+      const base = getDefaultBaseUrl();
+      const pair = `${base}?sync_url=${encodeURIComponent(settings.syncUrl)}&sync_token=${encodeURIComponent(settings.syncToken)}`;
+      syncPairUrlEl.textContent = pair;
+      syncPairBox.hidden = false;
+    } else {
+      syncPairBox.hidden = true;
+    }
+  }
+
+  async function syncNow({ silent = false } = {}) {
+    if (!isSyncConfigured() || syncInFlight) return;
+    syncInFlight = true;
+    syncLastError = '';
+    updateSyncUI();
+
+    try {
+      const payloadNotes = notes.map((n) => ({
+        id: n.id,
+        title: n.title || '',
+        text: n.text || '',
+        tags: Array.isArray(n.tags) ? n.tags : [],
+        pinned: Boolean(n.pinned),
+        isVoiceOnly: Boolean(n.isVoiceOnly),
+        duration: Number(n.duration || 0) || 0,
+        source: n.source || null,
+        createdAt: n.createdAt,
+        updatedAt: n.updatedAt || n.createdAt,
+        deleted: false
+      }));
+
+      // Include deleted tombstones so deletions propagate to other devices
+      Object.entries(settings.syncTombstones || {}).forEach(([id, ts]) => {
+        payloadNotes.push({
+          id,
+          title: '',
+          text: '',
+          tags: [],
+          pinned: false,
+          isVoiceOnly: false,
+          duration: 0,
+          source: null,
+          createdAt: ts,
+          updatedAt: ts,
+          deleted: true
+        });
+      });
+
+      const resp = await fetch(settings.syncUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ token: settings.syncToken, notes: payloadNotes })
+      });
+
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (!data || !data.ok) {
+        throw new Error(data && data.error === 'unauthorized' ? 'Неверный секретный ключ' : ((data && data.error) || 'Ответ с ошибкой'));
+      }
+
+      // Preserve local audio flags (audio blobs stay on this device)
+      const localAudioById = new Map();
+      notes.forEach((n) => {
+        if (n.hasAudio) localAudioById.set(n.id, true);
+      });
+
+      const serverNotes = Array.isArray(data.notes) ? data.notes : [];
+      const nextTombstones = {};
+      const nextNotes = [];
+
+      serverNotes.forEach((sn) => {
+        if (!sn || !sn.id) return;
+        if (sn.deleted) {
+          nextTombstones[sn.id] = sn.updatedAt || sn.createdAt || new Date().toISOString();
+          return;
+        }
+        nextNotes.push({
+          id: String(sn.id),
+          title: String(sn.title || ''),
+          text: String(sn.text || ''),
+          tags: Array.isArray(sn.tags) ? sn.tags : [],
+          pinned: Boolean(sn.pinned),
+          isVoiceOnly: Boolean(sn.isVoiceOnly),
+          duration: Number(sn.duration || 0) || 0,
+          source: sn.source || null,
+          createdAt: sn.createdAt || new Date().toISOString(),
+          updatedAt: sn.updatedAt || sn.createdAt || new Date().toISOString(),
+          hasAudio: Boolean(localAudioById.get(String(sn.id)))
+        });
+      });
+
+      nextNotes.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      notes = nextNotes;
+      settings.syncTombstones = nextTombstones;
+      settings.lastSyncedAt = data.syncedAt || new Date().toISOString();
+      persistSettings();
+      persistNotes(true);
+      render();
+      if (!silent) showToast(`Синхронизировано заметок: ${notes.length}`);
+    } catch (err) {
+      syncLastError = err && err.message ? err.message : 'Нет связи с Google Таблицей';
+      if (!silent) showToast(`Ошибка: ${syncLastError}`);
+    } finally {
+      syncInFlight = false;
+      updateSyncUI();
+    }
+  }
+
+  function buildAppsScriptCode(token) {
+    return `const SHEET_NAME = 'Notes';
+const SYNC_TOKEN = ${JSON.stringify(token)};
+const HEADERS = ['id','title','text','tags','pinned','isVoiceOnly','duration','source','createdAt','updatedAt','deleted'];
+
+function getSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAME) || ss.insertSheet(SHEET_NAME);
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+function jsonResponse_(payload) {
+  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(ContentService.MimeType.JSON);
+}
+function safeCell_(val) {
+  const s = String(val || '');
+  return /^[=+\\-@]/.test(s) ? "'" + s : s;
+}
+function readAllNotes_(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+  return sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues().map((r) => {
+    const id = String(r[0] || '').trim();
+    if (!id) return null;
+    let tags = [];
+    if (r[3]) { try { const p = JSON.parse(String(r[3])); tags = Array.isArray(p) ? p : []; } catch (_) { tags = String(r[3]).split(',').map((t) => t.trim()).filter(Boolean); } }
+    return {
+      id, title: String(r[1] || ''), text: String(r[2] || ''), tags,
+      pinned: r[4] === true || String(r[4]).toLowerCase() === 'true',
+      isVoiceOnly: r[5] === true || String(r[5]).toLowerCase() === 'true',
+      duration: Number(r[6] || 0) || 0, source: r[7] ? String(r[7]) : null,
+      createdAt: r[8] ? new Date(r[8]).toISOString() : new Date().toISOString(),
+      updatedAt: r[9] ? new Date(r[9]).toISOString() : (r[8] ? new Date(r[8]).toISOString() : new Date().toISOString()),
+      deleted: r[10] === true || String(r[10]).toLowerCase() === 'true'
+    };
+  }).filter(Boolean);
+}
+function writeAllNotes_(sheet, notes) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 1) sheet.getRange(2, 1, lastRow - 1, HEADERS.length).clearContent();
+  if (!notes.length) return;
+  const rows = notes.map((n) => [
+    String(n.id), safeCell_(n.title), safeCell_(n.text),
+    JSON.stringify(Array.isArray(n.tags) ? n.tags : []),
+    Boolean(n.pinned), Boolean(n.isVoiceOnly), Number(n.duration || 0) || 0,
+    n.source ? safeCell_(n.source) : '',
+    String(n.createdAt || new Date().toISOString()),
+    String(n.updatedAt || n.createdAt || new Date().toISOString()),
+    Boolean(n.deleted)
+  ]);
+  sheet.getRange(2, 1, rows.length, HEADERS.length).setValues(rows);
+}
+function mergeNotes_(serverNotes, clientNotes) {
+  const map = {};
+  const put = (n) => {
+    if (!n || !n.id) return;
+    const id = String(n.id), prev = map[id];
+    const tIn = Date.parse(n.updatedAt || n.createdAt || 0) || 0;
+    const tPrev = prev ? (Date.parse(prev.updatedAt || prev.createdAt || 0) || 0) : -1;
+    if (!prev || tIn >= tPrev) map[id] = {
+      id, title: String(n.title || ''), text: String(n.text || ''),
+      tags: Array.isArray(n.tags) ? n.tags : [], pinned: Boolean(n.pinned),
+      isVoiceOnly: Boolean(n.isVoiceOnly), duration: Number(n.duration || 0) || 0,
+      source: n.source ? String(n.source) : null,
+      createdAt: String(n.createdAt || new Date().toISOString()),
+      updatedAt: String(n.updatedAt || n.createdAt || new Date().toISOString()),
+      deleted: Boolean(n.deleted)
+    };
+  };
+  serverNotes.forEach(put); clientNotes.forEach(put);
+  return Object.values(map).sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+}
+function doGet(e) {
+  if (((e && e.parameter && e.parameter.token) || '') !== SYNC_TOKEN) return jsonResponse_({ ok: false, error: 'unauthorized' });
+  return jsonResponse_({ ok: true, notes: readAllNotes_(getSheet_()), syncedAt: new Date().toISOString() });
+}
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (body.token !== SYNC_TOKEN) return jsonResponse_({ ok: false, error: 'unauthorized' });
+    const sheet = getSheet_();
+    const merged = mergeNotes_(readAllNotes_(sheet), Array.isArray(body.notes) ? body.notes : []);
+    writeAllNotes_(sheet, merged);
+    return jsonResponse_({ ok: true, notes: merged, syncedAt: new Date().toISOString() });
+  } catch (err) { return jsonResponse_({ ok: false, error: String(err) }); }
+  finally { lock.releaseLock(); }
+}`;
   }
 
   function registerServiceWorker() {
