@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Голос — минималистичные голосовые заметки</title>
   <meta name="description" content="Быстрые голосовые заметки с мгновенной расшифровкой речи, локальным хранением и интеграцией с Быстрыми командами iPhone." />
-  <meta name="theme-color" content="#F7F6F2" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#121210" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#F3ECE0" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#17130F" media="(prefers-color-scheme: dark)" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Голос" />
@@ -50,11 +50,35 @@
         <div id="recording-panel" class="recording-panel" hidden>
           <div class="recording-meta">
             <span class="rec-indicator" aria-hidden="true"></span>
-            <span id="recording-status" class="rec-status">Слушаю…</span>
+            <span id="recording-status" class="rec-status">Записываю…</span>
             <span id="recording-timer" class="rec-timer">00:00</span>
           </div>
           <canvas id="waveform-canvas" class="waveform" width="640" height="48" aria-hidden="true"></canvas>
         </div>
+
+        <div id="review-panel" class="review-panel" hidden>
+          <div class="review-header">
+            <span class="review-label">Запись готова</span>
+            <span id="review-duration" class="rec-timer">00:00</span>
+          </div>
+          <audio id="review-audio" class="note-audio" controls preload="metadata" hidden></audio>
+          <div id="save-mode-group" class="choice-row" role="radiogroup" aria-label="Как сохранить запись">
+            <button type="button" class="choice-btn active" data-mode="transcript" role="radio" aria-checked="true">Расшифровать</button>
+            <button type="button" class="choice-btn" data-mode="voice" role="radio" aria-checked="false">Оставить голосовую</button>
+            <button type="button" class="choice-btn" data-mode="both" role="radio" aria-checked="false">Текст + голос</button>
+          </div>
+          <p id="review-hint" class="review-hint" hidden></p>
+        </div>
+
+        <label for="composer-title" class="sr-only">Название заметки</label>
+        <input
+          id="composer-title"
+          class="composer-title"
+          type="text"
+          maxlength="120"
+          placeholder="Название (необязательно)"
+          autocomplete="off"
+        />
 
         <label for="composer-input" class="sr-only">Текст заметки</label>
         <textarea
@@ -184,7 +208,7 @@
           </div>
 
           <p class="tip-line">
-            Совет: можно передавать тег через <code>&amp;tag=идея</code>. При открытии ссылки приложение само сохранит заметку и очистит адресную строку.
+            Совет: можно передавать название через <code>&amp;title=Покупки</code> и тег через <code>&amp;tag=идея</code>. При открытии ссылки приложение само сохранит заметку и очистит адресную строку.
           </p>
         </div>
 
@@ -278,8 +302,8 @@
         <div class="menu-divider"></div>
         <div class="menu-toggle-row">
           <div>
-            <strong>Сохранять аудиозапись</strong>
-            <p class="menu-sub">Хранить оригинал голоса вместе с текстом (локально)</p>
+            <strong>По умолчанию: текст + голос</strong>
+            <p class="menu-sub">После остановки записи всегда можно выбрать «Расшифровать» или «Оставить голосовую»</p>
           </div>
           <input id="save-audio-toggle" type="checkbox" class="switch" checked />
         </div>
@@ -289,8 +313,15 @@
           <span class="menu-hint">Необратимо</span>
         </button>
       </div>
+      <div id="storage-stats" class="storage-card" aria-live="polite">
+        <div class="storage-card-row">
+          <span class="storage-card-title">Память устройства</span>
+          <span id="storage-badge" class="storage-badge">Сохраняется</span>
+        </div>
+        <p id="storage-details" class="storage-card-details">Загрузка…</p>
+      </div>
       <p class="storage-note">
-        Заметки хранятся локально в браузере. Никакие данные не отправляются на сторонние серверы (кроме штатного движка распознавания речи вашего устройства).
+        Заметки и аудиозаписи хранятся локально в защищённой памяти браузера (IndexedDB + резервная копия в localStorage) и сохраняются после закрытия страницы.
       </p>
     </div>
   </div>

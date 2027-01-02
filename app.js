@@ -4,7 +4,9 @@
   const STORAGE_KEY = 'golos_notes_v1';
   const SETTINGS_KEY = 'golos_settings_v1';
   const DB_NAME = 'golos_audio_db';
+  const DB_VERSION = 2;
   const AUDIO_STORE = 'clips';
+  const NOTES_STORE = 'notes';
 
   const LANGS = [
     { code: 'ru-RU', label: 'RU' },
@@ -33,7 +35,13 @@
   let timerInterval = null;
   let interimText = '';
   let sessionFinalText = '';
+  let preRecordText = '';
+  let pendingTranscript = '';
   let pendingAudioBlob = null;
+  let pendingAudioUrl = null;
+  let pendingDurationSec = 0;
+  let reviewActive = false;
+  let saveMode = 'transcript'; // 'transcript' | 'voice' | 'both'
   let audioUrlCache = new Map();
 
   // DOM refs
@@ -44,6 +52,12 @@
   const recordingStatusEl = document.getElementById('recording-status');
   const recordingTimerEl = document.getElementById('recording-timer');
   const waveformCanvas = document.getElementById('waveform-canvas');
+  const reviewPanel = document.getElementById('review-panel');
+  const reviewDurationEl = document.getElementById('review-duration');
+  const reviewAudioEl = document.getElementById('review-audio');
+  const reviewHintEl = document.getElementById('review-hint');
+  const choiceBtns = document.querySelectorAll('.choice-btn');
+  const composerTitleInput = document.getElementById('composer-title');
   const composerInput = document.getElementById('composer-input');
   const interimPreview = document.getElementById('interim-preview');
   const clearComposerBtn = document.getElementById('clear-composer-btn');
@@ -76,6 +90,8 @@
   const importJsonInput = document.getElementById('import-json-input');
   const saveAudioToggle = document.getElementById('save-audio-toggle');
   const clearAllBtn = document.getElementById('clear-all-btn');
+  const storageBadgeEl = document.getElementById('storage-badge');
+  const storageDetailsEl = document.getElementById('storage-details');
 
   // Toast refs
   const toastEl = document.getElementById('toast');
@@ -93,6 +109,7 @@
     bindEvents();
     handleUrlActions();
     render();
+    hydrateStorage();
     registerServiceWorker();
   }
 
@@ -115,18 +132,20 @@
     } catch (_) {
       showToast('Не удалось сохранить заметку в браузере');
     }
+    syncNotesToDb(notes);
+    updateStorageStats();
   }
 
   function loadSettings() {
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
       if (raw) {
-        return { lang: 'ru-RU', saveAudio: true, ...JSON.parse(raw) };
+        return { lang: 'ru-RU', saveAudio: true, lastSaveMode: 'both', ...JSON.parse(raw) };
       }
     } catch (_) {
       // ignore
     }
-    return { lang: 'ru-RU', saveAudio: true };
+    return { lang: 'ru-RU', saveAudio: true, lastSaveMode: 'both' };
   }
 
   function persistSettings() {
@@ -157,20 +176,118 @@
     shortcutRecordUrlEl.textContent = `${base}?record=1`;
   }
 
-  // IndexedDB audio storage
+  // IndexedDB persistent storage (notes + audio clips)
+  let dbPromise = null;
+  let storagePersisted = null;
+
   function openAudioDb() {
-    return new Promise((resolve, reject) => {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
       if (!window.indexedDB) {
         reject(new Error('IndexedDB unavailable'));
         return;
       }
-      const req = indexedDB.open(DB_NAME, 1);
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
-        req.result.createObjectStore(AUDIO_STORE);
+        const db = req.result;
+        if (!db.objectStoreNames.contains(AUDIO_STORE)) {
+          db.createObjectStore(AUDIO_STORE);
+        }
+        if (!db.objectStoreNames.contains(NOTES_STORE)) {
+          db.createObjectStore(NOTES_STORE, { keyPath: 'id' });
+        }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error);
+      };
     });
+    return dbPromise;
+  }
+
+  async function loadNotesFromDb() {
+    try {
+      const db = await openAudioDb();
+      return new Promise((resolve) => {
+        const tx = db.transaction(NOTES_STORE, 'readonly');
+        const req = tx.objectStore(NOTES_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      });
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function syncNotesToDb(list) {
+    try {
+      const db = await openAudioDb();
+      return new Promise((resolve) => {
+        const tx = db.transaction(NOTES_STORE, 'readwrite');
+        const store = tx.objectStore(NOTES_STORE);
+        store.clear();
+        list.forEach((note) => {
+          if (note && note.id) store.put(note);
+        });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function hydrateStorage() {
+    // Ask browser to protect our notes & audio from automatic eviction
+    if (navigator.storage && navigator.storage.persist) {
+      try {
+        storagePersisted = await navigator.storage.persisted();
+        if (!storagePersisted) {
+          storagePersisted = await navigator.storage.persist();
+        }
+      } catch (_) {
+        storagePersisted = null;
+      }
+    }
+
+    const dbNotes = await loadNotesFromDb();
+    if (dbNotes.length > 0) {
+      // Merge DB notes with any localStorage-only notes (e.g. just added via Shortcut)
+      const byId = new Map();
+      dbNotes.forEach((n) => { if (n && n.id) byId.set(n.id, n); });
+      notes.forEach((n) => { if (n && n.id && !byId.has(n.id)) byId.set(n.id, n); });
+      const merged = [...byId.values()].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      const changed = merged.length !== notes.length;
+      notes = merged;
+      if (changed) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(notes)); } catch (_) {}
+        syncNotesToDb(notes);
+        render();
+      }
+    } else if (notes.length > 0) {
+      // First-time migration from localStorage -> IndexedDB
+      await syncNotesToDb(notes);
+    }
+
+    updateStorageStats();
+  }
+
+  async function updateStorageStats() {
+    if (!storageBadgeEl || !storageDetailsEl) return;
+    const audioCount = notes.filter((n) => n.hasAudio).length;
+    let usageLabel = '';
+    if (navigator.storage && navigator.storage.estimate) {
+      try {
+        const est = await navigator.storage.estimate();
+        const usedKb = (est.usage || 0) / 1024;
+        usageLabel = usedKb >= 1024
+          ? ` · ${(usedKb / 1024).toFixed(1)} МБ`
+          : ` · ${Math.max(1, Math.round(usedKb))} КБ`;
+      } catch (_) {}
+    }
+    storageBadgeEl.textContent = storagePersisted ? 'Защищена' : 'Локально';
+    storageDetailsEl.textContent = `Заметок: ${notes.length} · Аудио: ${audioCount}${usageLabel}`;
   }
 
   async function saveAudioClip(id, blob) {
@@ -219,6 +336,7 @@
   function handleUrlActions() {
     const params = new URLSearchParams(window.location.search);
     const incomingText = params.get('text') || params.get('note') || params.get('inbox');
+    const incomingTitle = (params.get('title') || '').trim();
     const incomingTag = params.get('tag');
     const shouldRecord = params.get('record') === '1' || params.get('new') === 'voice';
 
@@ -227,6 +345,7 @@
         ? incomingTag.split(',').map((t) => normalizeTag(t)).filter(Boolean)
         : extractInlineTags(incomingText);
       addNote({
+        title: incomingTitle,
         text: incomingText.trim(),
         tags,
         source: 'Команда iPhone'
@@ -237,6 +356,7 @@
     }
 
     if (shouldRecord) {
+      if (incomingTitle) composerTitleInput.value = incomingTitle;
       cleanUrl();
       // Try starting recording immediately; if browser blocks without gesture, highlight button
       setTimeout(() => {
@@ -262,6 +382,22 @@
       persistSettings();
       langToggleBtn.textContent = next.label;
       showToast(`Язык распознавания: ${next.code === 'ru-RU' ? 'Русский' : 'English'}`);
+    });
+
+    composerTitleInput.addEventListener('input', syncComposerButtons);
+    composerTitleInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (!composerInput.hidden) composerInput.focus();
+        else saveComposerNote();
+      }
+    });
+
+    choiceBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        applySaveMode(btn.dataset.mode);
+      });
     });
 
     composerInput.addEventListener('input', () => {
@@ -388,6 +524,7 @@
 
     // Menu modal
     openMenuBtn.addEventListener('click', () => {
+      updateStorageStats();
       menuModal.hidden = false;
     });
     closeMenuModalBtn.addEventListener('click', () => {
@@ -429,17 +566,136 @@
   }
 
   function syncComposerButtons() {
+    const hasTitle = composerTitleInput.value.trim().length > 0;
     const hasText = composerInput.value.trim().length > 0;
-    saveNoteBtn.disabled = !hasText && !pendingAudioBlob;
-    clearComposerBtn.hidden = !hasText && !pendingAudioBlob && selectedComposerTags.size === 0;
+    const canSave = reviewActive
+      ? (saveMode === 'voice' ? Boolean(pendingAudioBlob) : (hasText || Boolean(pendingAudioBlob)))
+      : (hasText || Boolean(pendingAudioBlob));
+
+    saveNoteBtn.disabled = !canSave;
+    clearComposerBtn.hidden = !hasTitle && !hasText && !pendingAudioBlob && !reviewActive && selectedComposerTags.size === 0;
+
+    if (reviewActive) {
+      if (saveMode === 'voice') saveNoteBtn.textContent = 'Сохранить голосовую';
+      else if (saveMode === 'transcript') saveNoteBtn.textContent = 'Сохранить текст';
+      else saveNoteBtn.textContent = 'Сохранить оба';
+    } else {
+      saveNoteBtn.textContent = 'Сохранить';
+    }
+  }
+
+  function applySaveMode(mode) {
+    saveMode = mode;
+    choiceBtns.forEach((btn) => {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', String(active));
+    });
+
+    if (mode === 'voice') {
+      composerInput.hidden = true;
+      reviewAudioEl.hidden = !pendingAudioBlob;
+      reviewHintEl.hidden = false;
+      reviewHintEl.textContent = 'Сохранится только аудиозапись — можете дать ей название выше.';
+    } else if (mode === 'transcript') {
+      composerInput.hidden = false;
+      composerInput.value = pendingTranscript || composerInput.value;
+      autoGrowTextarea(composerInput);
+      reviewAudioEl.hidden = true;
+      reviewHintEl.hidden = true;
+    } else {
+      composerInput.hidden = false;
+      composerInput.value = pendingTranscript || composerInput.value;
+      autoGrowTextarea(composerInput);
+      reviewAudioEl.hidden = !pendingAudioBlob;
+      reviewHintEl.hidden = true;
+    }
+
+    settings.lastSaveMode = mode;
+    persistSettings();
+    syncComposerButtons();
+  }
+
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+
+  function openReviewPanel() {
+    const hasTranscript = pendingTranscript.trim().length > 0;
+    const hasAudio = Boolean(pendingAudioBlob);
+
+    if (!hasTranscript && !hasAudio) {
+      showToast('Ничего не записано — попробуйте ещё раз');
+      return;
+    }
+
+    reviewActive = true;
+    reviewPanel.hidden = false;
+    reviewDurationEl.textContent = formatDuration(pendingDurationSec);
+
+    if (pendingAudioUrl) {
+      URL.revokeObjectURL(pendingAudioUrl);
+      pendingAudioUrl = null;
+    }
+    if (hasAudio) {
+      pendingAudioUrl = URL.createObjectURL(pendingAudioBlob);
+      reviewAudioEl.src = pendingAudioUrl;
+    } else {
+      reviewAudioEl.removeAttribute('src');
+    }
+
+    choiceBtns.forEach((btn) => {
+      const m = btn.dataset.mode;
+      if (m === 'transcript') btn.disabled = !hasTranscript;
+      else if (m === 'voice') btn.disabled = !hasAudio;
+      else if (m === 'both') btn.disabled = !(hasTranscript && hasAudio);
+    });
+
+    // Pick initial mode smartly based on what was actually captured
+    let initial = 'transcript';
+    if (hasTranscript && hasAudio) {
+      if (settings.saveAudio && settings.lastSaveMode === 'both') initial = 'both';
+      else if (settings.lastSaveMode === 'voice') initial = 'voice';
+      else initial = 'transcript';
+    } else if (hasAudio && !hasTranscript) {
+      initial = 'voice';
+    }
+
+    applySaveMode(initial);
+    if (!hasTranscript && hasAudio) {
+      reviewHintEl.hidden = false;
+      reviewHintEl.textContent = 'Речь не распознана — сохраните голосовую заметку или впишите название/текст вручную.';
+    }
+    composerTitleInput.focus();
+  }
+
+  function closeReviewPanel() {
+    reviewActive = false;
+    reviewPanel.hidden = true;
+    reviewAudioEl.hidden = true;
+    reviewAudioEl.removeAttribute('src');
+    reviewHintEl.hidden = true;
+    composerInput.hidden = false;
+    if (pendingAudioUrl) {
+      URL.revokeObjectURL(pendingAudioUrl);
+      pendingAudioUrl = null;
+    }
   }
 
   function resetComposer() {
+    closeReviewPanel();
+    composerTitleInput.value = '';
     composerInput.value = '';
     composerInput.style.height = '';
     interimText = '';
     sessionFinalText = '';
+    preRecordText = '';
+    pendingTranscript = '';
     pendingAudioBlob = null;
+    pendingDurationSec = 0;
     interimPreview.hidden = true;
     interimPreview.textContent = '';
     selectedComposerTags.clear();
@@ -452,29 +708,41 @@
   }
 
   function extractInlineTags(text) {
-    const matches = text.match(/#([\p{L}\p{N}_-]+)/gu) || [];
+    const matches = (text || '').match(/#([\p{L}\p{N}_-]+)/gu) || [];
     return [...new Set(matches.map((m) => normalizeTag(m)))];
   }
 
   async function saveComposerNote() {
-    const text = composerInput.value.trim();
-    if (!text && !pendingAudioBlob) return;
+    const title = composerTitleInput.value.trim();
+    const isVoiceOnly = reviewActive && saveMode === 'voice';
+    const text = isVoiceOnly ? '' : composerInput.value.trim();
+    const keepAudio = reviewActive
+      ? (saveMode === 'voice' || saveMode === 'both')
+      : Boolean(pendingAudioBlob);
+    const audioBlob = keepAudio ? pendingAudioBlob : null;
+    const duration = keepAudio ? pendingDurationSec : 0;
 
-    const tags = [...new Set([...selectedComposerTags, ...extractInlineTags(text)])];
-    const audioBlob = pendingAudioBlob;
+    if (!text && !audioBlob) return;
+
+    const tags = [...new Set([...selectedComposerTags, ...extractInlineTags(`${title} ${text}`)])];
+    const source = isVoiceOnly ? 'Голосовая' : (audioBlob || reviewActive ? 'Голос' : null);
+
     resetComposer();
 
     await addNote({
-      text: text || 'Голосовая заметка',
+      title,
+      text,
       tags,
       audioBlob,
-      source: audioBlob ? 'Голос' : null
+      duration,
+      isVoiceOnly,
+      source
     });
 
-    showToast('Сохранено');
+    showToast(isVoiceOnly ? 'Голосовая сохранена' : 'Сохранено');
   }
 
-  async function addNote({ text, tags = [], audioBlob = null, source = null }) {
+  async function addNote({ title = '', text = '', tags = [], audioBlob = null, duration = 0, isVoiceOnly = false, source = null }) {
     const id = (crypto.randomUUID && crypto.randomUUID()) || `n_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     let hasAudio = false;
     if (audioBlob) {
@@ -482,10 +750,13 @@
     }
     const note = {
       id,
+      title,
       text,
       tags,
       pinned: false,
       hasAudio,
+      duration: duration || 0,
+      isVoiceOnly: Boolean(isVoiceOnly),
       source,
       createdAt: new Date().toISOString()
     };
@@ -498,6 +769,14 @@
   // Recording & Speech Recognition
   async function startRecording() {
     if (isRecording) return;
+
+    // Close any previous review panel cleanly before starting a fresh recording
+    if (reviewActive) {
+      closeReviewPanel();
+      pendingAudioBlob = null;
+      pendingTranscript = '';
+      pendingDurationSec = 0;
+    }
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     const canCaptureAudio = Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
@@ -512,13 +791,13 @@
     }
 
     let micError = null;
-    // Request mic stream for waveform + optional audio clip
+    // Always capture audio when possible so user can pick "Оставить голосовую" after stopping
     if (canCaptureAudio) {
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         setupWaveform(mediaStream);
 
-        if (settings.saveAudio && window.MediaRecorder) {
+        if (window.MediaRecorder) {
           audioChunks = [];
           try {
             mediaRecorder = new MediaRecorder(mediaStream);
@@ -528,7 +807,6 @@
             mediaRecorder.onstop = () => {
               if (audioChunks.length > 0) {
                 pendingAudioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-                syncComposerButtons();
               }
             };
             mediaRecorder.start();
@@ -538,7 +816,6 @@
         }
       } catch (err) {
         micError = err;
-        // If there is no SpeechRecognition fallback either, explain the real reason
         if (!SpeechRecognition) {
           const msg = getMicErrorMessage(err);
           showToast(msg);
@@ -548,16 +825,18 @@
     }
 
     isRecording = true;
-    sessionFinalText = composerInput.value ? `${composerInput.value.trim()} ` : '';
+    preRecordText = composerInput.value.trim();
+    sessionFinalText = preRecordText ? `${preRecordText} ` : '';
     interimText = '';
+    pendingTranscript = '';
+    pendingAudioBlob = null;
+    pendingDurationSec = 0;
     recordStartTime = Date.now();
-    updateRecordingUI(true, SpeechRecognition ? 'Слушаю…' : 'Запись аудио…');
+    updateRecordingUI(true, SpeechRecognition ? 'Записываю…' : 'Запись аудио…');
 
     timerInterval = setInterval(() => {
       const sec = Math.floor((Date.now() - recordStartTime) / 1000);
-      const m = String(Math.floor(sec / 60)).padStart(2, '0');
-      const s = String(sec % 60).padStart(2, '0');
-      recordingTimerEl.textContent = `${m}:${s}`;
+      recordingTimerEl.textContent = formatDuration(sec);
     }, 250);
 
     if (SpeechRecognition) {
@@ -606,7 +885,6 @@
 
       recognition.onend = () => {
         if (isRecording) {
-          // Auto-restart on silent breaks in iOS/Chrome
           try {
             recognition.start();
           } catch (_) {
@@ -646,9 +924,10 @@
     return 'Нет доступа к микрофону. Откройте приложение по HTTPS в Safari или Chrome.';
   }
 
-  function stopRecording(autoSaveIfSpoken) {
+  function stopRecording(openChoicePanel) {
     if (!isRecording) return;
     isRecording = false;
+    pendingDurationSec = Math.max(1, Math.round((Date.now() - recordStartTime) / 1000));
 
     clearInterval(timerInterval);
     if (animFrameId) cancelAnimationFrame(animFrameId);
@@ -671,17 +950,19 @@
         analyser = null;
       }
 
-      if (interimText) {
-        composerInput.value = `${(sessionFinalText || composerInput.value).trim()} ${interimText}`.trim();
+      const combined = `${(sessionFinalText || composerInput.value).trim()} ${interimText}`.trim();
+      pendingTranscript = combined;
+      if (combined) {
+        composerInput.value = combined;
         autoGrowTextarea(composerInput);
       }
 
       updateRecordingUI(false);
-      syncComposerButtons();
 
-      // Auto-save when stopped and text/audio exists for effortless one-tap flow
-      if (autoSaveIfSpoken && (composerInput.value.trim() || pendingAudioBlob)) {
-        saveComposerNote();
+      if (openChoicePanel) {
+        openReviewPanel();
+      } else {
+        syncComposerButtons();
       }
     };
 
@@ -693,13 +974,13 @@
     }
   }
 
-  function updateRecordingUI(active, statusText = 'Слушаю…') {
+  function updateRecordingUI(active, statusText = 'Записываю…') {
     captureSurface.classList.toggle('is-recording', active);
     recordingPanel.hidden = !active;
     recordingStatusEl.textContent = statusText;
     recordBtn.classList.toggle('is-recording', active);
     recordBtn.setAttribute('aria-pressed', String(active));
-    recordBtn.setAttribute('aria-label', active ? 'Остановить запись и сохранить' : 'Начать голосовую запись');
+    recordBtn.setAttribute('aria-label', active ? 'Остановить запись и выбрать формат' : 'Начать голосовую запись');
     if (!active) {
       recordingTimerEl.textContent = '00:00';
       interimPreview.hidden = true;
@@ -728,7 +1009,7 @@
     const height = waveformCanvas.height;
     const data = new Uint8Array(analyser.frequencyBinCount);
     const bars = 44;
-    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#c83e2b';
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#b8422c';
 
     const loop = () => {
       if (!isRecording || !analyser) return;
@@ -800,7 +1081,7 @@
           if (!(note.tags || []).includes(activeTagFilter)) return false;
         }
         if (searchQuery) {
-          const hay = `${note.text} ${(note.tags || []).join(' ')}`.toLowerCase();
+          const hay = `${note.title || ''} ${note.text || ''} ${(note.tags || []).join(' ')}`.toLowerCase();
           return hay.includes(searchQuery);
         }
         return true;
@@ -824,24 +1105,63 @@
       const card = document.createElement('article');
       card.className = `note-card${note.pinned ? ' is-pinned' : ''}`;
 
-      const textEl = document.createElement('p');
-      textEl.className = 'note-text';
-      textEl.textContent = note.text;
-      textEl.contentEditable = 'true';
-      textEl.spellcheck = true;
-      textEl.title = 'Нажмите, чтобы отредактировать';
-      textEl.addEventListener('blur', () => {
-        const updated = textEl.textContent.trim();
-        if (updated && updated !== note.text) {
-          note.text = updated;
+      // Editable title (shows "+ Название" hint when empty)
+      const titleEl = document.createElement('div');
+      titleEl.className = `note-title${note.title ? '' : ' is-empty'}`;
+      titleEl.textContent = note.title || '+ Название';
+      titleEl.contentEditable = 'true';
+      titleEl.spellcheck = true;
+      titleEl.setAttribute('role', 'textbox');
+      titleEl.setAttribute('aria-label', 'Название заметки');
+      titleEl.addEventListener('focus', () => {
+        if (!note.title) {
+          titleEl.textContent = '';
+          titleEl.classList.remove('is-empty');
+        }
+      });
+      titleEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          titleEl.blur();
+        }
+      });
+      titleEl.addEventListener('blur', () => {
+        const updated = titleEl.textContent.trim();
+        if (updated !== (note.title || '')) {
+          note.title = updated;
           note.tags = [...new Set([...(note.tags || []), ...extractInlineTags(updated)])];
           persistNotes();
           renderFilterChips();
-        } else if (!updated) {
-          textEl.textContent = note.text;
+        }
+        if (!note.title) {
+          titleEl.textContent = '+ Название';
+          titleEl.classList.add('is-empty');
         }
       });
-      card.appendChild(textEl);
+      card.appendChild(titleEl);
+
+      // Show text paragraph unless it's a pure voice memo
+      const showText = !note.isVoiceOnly && note.text && note.text.trim();
+      if (showText) {
+        const textEl = document.createElement('p');
+        textEl.className = 'note-text';
+        textEl.textContent = note.text;
+        textEl.contentEditable = 'true';
+        textEl.spellcheck = true;
+        textEl.title = 'Нажмите, чтобы отредактировать';
+        textEl.addEventListener('blur', () => {
+          const updated = textEl.textContent.trim();
+          if (updated && updated !== note.text) {
+            note.text = updated;
+            note.tags = [...new Set([...(note.tags || []), ...extractInlineTags(updated)])];
+            persistNotes();
+            renderFilterChips();
+          } else if (!updated) {
+            textEl.textContent = note.text;
+          }
+        });
+        card.appendChild(textEl);
+      }
 
       if (note.hasAudio) {
         const audioPlaceholder = document.createElement('div');
@@ -860,6 +1180,13 @@
       timeEl.textContent = formatTime(note.createdAt);
       info.appendChild(timeEl);
 
+      if (note.isVoiceOnly || (note.hasAudio && !showText)) {
+        const vp = document.createElement('span');
+        vp.className = 'voice-pill';
+        vp.textContent = note.duration ? `Голосовая · ${formatDuration(note.duration)}` : 'Голосовая';
+        info.appendChild(vp);
+      }
+
       if (note.source === 'Команда iPhone') {
         const src = document.createElement('span');
         src.className = 'note-source';
@@ -877,6 +1204,8 @@
       const actions = document.createElement('div');
       actions.className = 'note-actions';
 
+      const sharePayload = [note.title, note.text].filter(Boolean).join('\n\n') || (note.title || 'Голосовая заметка');
+
       const pinBtn = makeActionBtn(
         note.pinned ? 'Открепить' : 'Закрепить',
         `<svg width="14" height="14" viewBox="0 0 24 24" fill="${note.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1Z"/></svg>`,
@@ -891,7 +1220,7 @@
       const copyBtn = makeActionBtn(
         'Копировать',
         `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
-        () => copyText(note.text, 'Скопировано')
+        () => copyText(sharePayload, 'Скопировано')
       );
 
       const delBtn = makeActionBtn(
@@ -907,7 +1236,7 @@
         const shareBtn = makeActionBtn(
           'Поделиться',
           `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>`,
-          () => navigator.share({ text: note.text }).catch(() => {})
+          () => navigator.share({ title: note.title || undefined, text: sharePayload }).catch(() => {})
         );
         actions.insertBefore(shareBtn, delBtn);
       }
@@ -984,9 +1313,10 @@
     notes.forEach((n) => {
       const date = new Date(n.createdAt).toLocaleString('ru-RU');
       const tags = (n.tags || []).map((t) => `#${t}`).join(' ');
-      lines.push(`## ${date}${tags ? ` · ${tags}` : ''}`);
+      const heading = n.title ? `${n.title} — ${date}` : date;
+      lines.push(`## ${heading}${tags ? ` · ${tags}` : ''}`);
       lines.push('');
-      lines.push(n.text);
+      lines.push(n.isVoiceOnly ? `*(Голосовая заметка${n.duration ? `, ${formatDuration(n.duration)}` : ''})*` : (n.text || ''));
       lines.push('');
     });
     downloadFile('golos-notes.md', lines.join('\n'), 'text/markdown;charset=utf-8');
@@ -1013,8 +1343,8 @@
         const existingIds = new Set(notes.map((n) => n.id));
         let added = 0;
         incoming.forEach((n) => {
-          if (n && typeof n.text === 'string' && !existingIds.has(n.id)) {
-            notes.push({ ...n, hasAudio: false });
+          if (n && (typeof n.text === 'string' || typeof n.title === 'string') && !existingIds.has(n.id)) {
+            notes.push({ title: '', text: '', ...n, hasAudio: false });
             added++;
           }
         });
